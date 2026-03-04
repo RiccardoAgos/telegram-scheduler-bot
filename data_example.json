@@ -1,0 +1,17 @@
+{
+    "users": {
+      "USER_ID": {
+        "chatId": 123456789,
+        "timezone": "Europe/Rome",
+        "events": [
+          {
+            "id": "EVT-001",
+            "title": "Dentist appointment",
+            "startISO": "2026-03-04T10:30:00+01:00",
+            "endISO": "2026-03-04T11:00:00+01:00",
+            "createdAtISO": "2026-03-03T18:20:00+01:00"
+          }
+        ]
+      }
+    }
+  }
