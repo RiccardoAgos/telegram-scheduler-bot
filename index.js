@@ -271,6 +271,23 @@ cron.schedule(
   { timezone: ZONE }
 );
 
+cron.schedule(
+  "5 0 * * *",
+  async () => {
+    const data = load();
+    const todayISO = DateTime.now().setZone(ZONE).toISODate();
+
+    const before = data.events.length;
+    data.events = data.events.filter((e) => e.date >= todayISO);
+
+    if (data.events.length !== before) {
+      save(data);
+      console.log(`Pulizia eventi: rimossi ${before - data.events.length} eventi passati`);
+    }
+  },
+  { timezone: ZONE }
+);
+
 bot.launch();
 console.log("Bot avviato 🚀");
 
