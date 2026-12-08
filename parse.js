@@ -1,124 +1,68 @@
 const { DateTime } = require("luxon");
 
-const MONTHS_IT = {
-  gennaio: 1, febbraio: 2, marzo: 3, aprile: 4, maggio: 5, giugno: 6,
-  luglio: 7, agosto: 8, settembre: 9, ottobre: 10, novembre: 11, dicembre: 12,
-};
-
-function isTimeToken(t) {
-  return /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
-}
+const MONTHS_IT = { gennaio: 1, febbraio: 2, marzo: 3, aprile: 4, maggio: 5, giugno: 6,
+  luglio: 7, agosto: 8, settembre: 9, ottobre: 10, novembre: 11, dicembre: 12 };
+const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 function minutes(hhmm) {
-  const [h, m] = hhmm.split(":").map(Number);
-  return h * 60 + m;
+  const [hours, mins] = hhmm.split(":").map(Number);
+  return hours * 60 + mins;
 }
 
-function addOneHour(hhmm) {
-  const mins = minutes(hhmm) + 60;
-  const h = Math.floor(mins / 60) % 24;
-  const m = mins % 60;
-  return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
-}
-
-function parseDateFromTail(tokens, zone) {
-  // Last token: DD/MM or DD/MM/YYYY
-  const last = tokens[tokens.length - 1];
-  const m1 = last?.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?$/);
-  if (m1) {
-    const day = Number(m1[1]);
-    const month = Number(m1[2]);
-    const year = m1[3] ? Number(m1[3]) : DateTime.now().setZone(zone).year;
-    const dt = DateTime.fromObject({ year, month, day }, { zone });
-    if (!dt.isValid) return { ok: false };
-    return { ok: true, dt, consumed: 1 };
+function parseDate(tokens, zone, now) {
+  let day, month, year, consumed;
+  const numeric = tokens.at(-1)?.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?$/);
+  if (numeric) {
+    day = Number(numeric[1]); month = Number(numeric[2]);
+    year = numeric[3] ? Number(numeric[3]) : undefined; consumed = 1;
+  } else {
+    const explicitYear = /^\d{4}$/.test(tokens.at(-1) ?? "");
+    const offset = explicitYear ? 1 : 0;
+    const dayToken = tokens.at(-2 - offset);
+    month = MONTHS_IT[tokens.at(-1 - offset)?.toLowerCase()];
+    if (!/^\d{1,2}$/.test(dayToken ?? "") || !month) return null;
+    day = Number(dayToken); year = explicitYear ? Number(tokens.at(-1)) : undefined;
+    consumed = explicitYear ? 3 : 2;
   }
-
-  // Last 2 tokens: DD + monthName (italian)
-  const t2 = tokens[tokens.length - 2];
-  const t3 = tokens[tokens.length - 1];
-  if (t2 && t3) {
-    const day = Number(t2);
-    const monthName = t3.toLowerCase();
-    const month = MONTHS_IT[monthName];
-    if (!Number.isNaN(day) && month) {
-      const year = DateTime.now().setZone(zone).year;
-      const dt = DateTime.fromObject({ year, month, day }, { zone });
-      if (!dt.isValid) return { ok: false };
-      return { ok: true, dt, consumed: 2 };
-    }
+  const today = now.setZone(zone).startOf("day");
+  if (year !== undefined) {
+    const date = DateTime.fromObject({ year, month, day }, { zone });
+    if (!date.isValid) return null;
+    return { date, consumed, past: date < today };
   }
-
-  return { ok: false };
+  for (let offset = 0; offset <= 8; offset++) {
+    const date = DateTime.fromObject({ year: today.year + offset, month, day }, { zone });
+    if (date.isValid && date >= today) return { date, consumed, past: false };
+  }
+  return null;
 }
 
-/**
- * Expected:
- * <title> <start> <end?> <date>
- * Examples:
- * Fisioterapista 13:00 17 gennaio
- * Allenamento 18:00 19:30 12/04
- */
-function parseEventText(text, zone) {
-  const raw = text.trim().replace(/\s+/g, " ");
+function parseEventText(text, zone = "Europe/Rome", now = DateTime.now()) {
+  const raw = String(text).trim().replace(/\s+/g, " ");
   if (!raw) return { ok: false, missing: "testo" };
-
   const tokens = raw.split(" ");
-  const timeIdx = tokens
-    .map((t, i) => (isTimeToken(t) ? i : -1))
-    .filter((i) => i >= 0);
-
-  if (timeIdx.length === 0) {
-    return { ok: false, missing: "orario di inizio", hint: "Impegno 13:00 14:00 17 gennaio" };
+  const startIndex = tokens.findIndex(token => TIME.test(token));
+  if (startIndex < 0) return { ok: false, missing: "orario di inizio", hint: "Visita 13:00 14:00 17/01" };
+  const date = parseDate(tokens, zone, now);
+  if (!date) return { ok: false, missing: "data valida alla fine", hint: "Visita 13:00 14:00 17/01/2027" };
+  if (date.past) return { ok: false, error: "La data indicata è già passata. Controlla l'anno." };
+  const title = tokens.slice(0, startIndex).join(" ");
+  if (!title) return { ok: false, missing: "titolo impegno", hint: "Allenamento 18:00 19:30 12/04" };
+  if (Array.from(title).length > 200) return { ok: false, error: "Usa un titolo di massimo 200 caratteri." };
+  const times = tokens.slice(startIndex, tokens.length - date.consumed);
+  if (times.length < 1 || times.length > 2 || !times.every(token => TIME.test(token))) {
+    return { ok: false, error: "Indica uno o due orari, seguiti dalla data, senza altri elementi." };
   }
-
-  const startIndex = timeIdx[0];
-  const start = tokens[startIndex];
-
-  let end = null;
-  let endIndex = null;
-  if (timeIdx.length >= 2) {
-    endIndex = timeIdx[1];
-    end = tokens[endIndex];
+  const start = times[0];
+  const endMinutes = minutes(start) + 60;
+  const end = times[1] ?? (endMinutes < 1440
+    ? `${String(Math.floor(endMinutes / 60)).padStart(2, "0")}:${String(endMinutes % 60).padStart(2, "0")}`
+    : null);
+  if (!end || minutes(end) <= minutes(start)) {
+    return { ok: false, error: "La fine deve essere dopo l'inizio, nello stesso giorno. Specifica l'orario di fine." };
   }
-
-  const dateParse = parseDateFromTail(tokens, zone);
-  if (!dateParse.ok) {
-    return { ok: false, missing: "data", hint: "Impegno 13:00 14:00 17 gennaio (o 17/01)" };
-  }
-
-  const title = tokens.slice(0, startIndex).join(" ").trim();
-  if (!title) {
-    return { ok: false, missing: "titolo impegno", hint: "Allenamento 18:00 19:30 12/04" };
-  }
-
-  // If end exists but is placed after date tokens -> malformed ordering
-  const dateStartIdx = tokens.length - dateParse.consumed;
-  if (end && endIndex >= dateStartIdx) {
-    return { ok: false, missing: "data (mettila alla fine)", hint: "Impegno 13:00 14:00 17 gennaio" };
-  }
-
-  if (!end) end = addOneHour(start);
-
-  if (minutes(end) <= minutes(start)) {
-    return { ok: false, error: "Orario di fine deve essere dopo l'inizio" };
-  }
-
-  // Avoid creating past events accidentally: if date is before today, assume next year
-  const today = DateTime.now().setZone(zone).startOf("day");
-  let dt = dateParse.dt.startOf("day");
-  if (dt < today) dt = dt.plus({ years: 1 });
-
-  return {
-    ok: true,
-    event: {
-      title,
-      dateISO: dt.toISODate(), // YYYY-MM-DD
-      start,
-      end,
-      prettyDate: dt.toFormat("dd/LL/yyyy"),
-    },
-  };
+  return { ok: true, event: { title, dateISO: date.date.toISODate(), start, end,
+    prettyDate: date.date.toFormat("dd/LL/yyyy") } };
 }
 
 module.exports = { parseEventText, minutes };

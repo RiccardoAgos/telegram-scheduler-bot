@@ -1,295 +1,209 @@
-require("dotenv").config();
+const path = require("node:path");
 const { Telegraf } = require("telegraf");
 const cron = require("node-cron");
 const { DateTime } = require("luxon");
-
-const { load, save, allocateId } = require("./store");
+const { createStore, ensureUser, allocateId } = require("./store");
 const { parseEventText, minutes } = require("./parse");
 
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const MY_USER_ID = Number(process.env.MY_USER_ID);
-const ZONE = process.env.TZ || "Europe/Rome";
-const LOCALE = "it";
-
-if (!BOT_TOKEN) throw new Error("Missing BOT_TOKEN in .env");
-if (!MY_USER_ID) throw new Error("Missing MY_USER_ID in .env");
-
-const bot = new Telegraf(BOT_TOKEN);
-
-// ---------- HTML helpers ----------
-function esc(s) {
-  return String(s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+function esc(value) {
+  return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-function dtFromISO(dateISO) {
-  return DateTime.fromISO(dateISO, { zone: ZONE }).setLocale(LOCALE);
+function splitHTMLLines(text) {
+  const chunks = [];
+  let chunk = "";
+  for (const line of text.split("\n")) {
+    if (line.length > 3500) throw new Error("Riga di risposta troppo lunga.");
+    if (chunk && chunk.length + line.length + 1 > 3500) { chunks.push(chunk); chunk = ""; }
+    chunk += (chunk ? "\n" : "") + line;
+  }
+  if (chunk) chunks.push(chunk);
+  return chunks;
 }
 
-function weekdayDateLabel(dateISO) {
-  const dt = dtFromISO(dateISO);
-  // "lunedì 03/03/2026"
-  return `${dt.toFormat("cccc")} ${dt.toFormat("dd/LL/yyyy")}`;
-}
-
-function overlaps(aStart, aEnd, bStart, bEnd) {
-  return minutes(aStart) < minutes(bEnd) && minutes(aEnd) > minutes(bStart);
-}
-
-function listEventsForDate(data, dateISO) {
-  return data.events
-    .filter((e) => e.date === dateISO)
+function createSchedulerBot({ token, zone = "Europe/Rome", legacyOwnerId,
+  storage = createStore(path.join(__dirname, "data.json"), { legacyOwnerId }),
+  scheduler = cron, now = () => DateTime.now(), logger = console } = {}) {
+  if (!token) throw new Error("Configura BOT_TOKEN nel file .env.");
+  if (!DateTime.now().setZone(zone).isValid) throw new Error("Fuso orario TZ non valido.");
+  storage.load();
+  const bot = new Telegraf(token);
+  let stopping = false;
+  const today = () => now().setZone(zone).startOf("day");
+  const label = date => DateTime.fromISO(date, { zone }).setLocale("it").toFormat("cccc dd/LL/yyyy");
+  const dayEvents = (user, date) => user.events.filter(event => event.date === date)
     .sort((a, b) => a.start.localeCompare(b.start));
-}
+  const eventLine = event => `#${event.id}  <code>${esc(event.start)}–${esc(event.end)}</code>  <b>${esc(Array.from(event.title).slice(0, 200).join(""))}</b>`;
+  const dayBlock = (date, events) => `📅 <b>${esc(label(date))}</b>\n` +
+    (events.length ? events.map(eventLine).join("\n") : "<i>(nessun impegno)</i>");
+  const replyHTML = async (ctx, text) => {
+    for (const chunk of splitHTMLLines(text)) await ctx.reply(chunk, { parse_mode: "HTML" });
+  };
 
-function formatEventLine(e) {
-  return `#${e.id}  <code>${esc(e.start)}–${esc(e.end)}</code>  <b>${esc(e.title)}</b>`;
-}
-
-function formatDayBlock(dateISO, events) {
-  const header = `📅 <b>${esc(weekdayDateLabel(dateISO))}</b>`;
-  if (!events.length) return `${header}\n<i>(nessun impegno)</i>`;
-  return `${header}\n` + events.map(formatEventLine).join("\n");
-}
-
-function formatUsage(missing, hint) {
-  const ex = hint || "Fisioterapista 13:00 14:00 17 gennaio";
-  return (
-    `❌ <b>Manca:</b> ${esc(missing)}\n` +
-    `Riscrivi tutto così:\n` +
-    `<code>${esc(ex)}</code>`
-  );
-}
-
-// ---------- Access control (single-user) ----------
-bot.use(async (ctx, next) => {
-  const fromId = ctx.from?.id;
-  if (!fromId) return;
-
-  if (fromId !== MY_USER_ID) {
-    try {
-      await ctx.reply("⛔ Accesso negato");
-    } catch {}
-    return;
-  }
-  return next();
-});
-
-// ---------- Commands ----------
-bot.start(async (ctx) => {
-  const data = load();
-  data.meta.chat_id = ctx.chat.id;
-  save(data);
-
-  const msg =
-    `✅ <b>Bot attivo</b>\n\n` +
-    `Formato:\n` +
-    `<code>&lt;impegno&gt; &lt;ora_inizio&gt; &lt;ora_fine?&gt; &lt;data&gt;</code>\n\n` +
-    `Esempi:\n` +
-    `<code>Fisioterapista 13:00 17 gennaio</code>\n` +
-    `<code>Allenamento 18:00 19:30 12/04</code>\n\n` +
-    `Comandi:\n` +
-    `<code>/oggi</code>  <code>/prossimi</code>  <code>/settimana</code>\n` +
-    `<code>/cancella &lt;ID&gt;</code>\n\n` +
-    `Reminder: <b>09:00</b> (oggi) + <b>23:00</b> (domani)`;
-
-  await ctx.reply(msg, { parse_mode: "HTML" });
-});
-
-bot.command("oggi", async (ctx) => {
-  const data = load();
-  const todayISO = DateTime.now().setZone(ZONE).toISODate();
-  const rows = listEventsForDate(data, todayISO);
-
-  await ctx.reply(formatDayBlock(todayISO, rows), { parse_mode: "HTML" });
-});
-
-bot.command("settimana", async (ctx) => {
-  const data = load();
-  const start = DateTime.now().setZone(ZONE).startOf("day");
-
-  const days = [];
-  for (let i = 0; i < 7; i++) {
-    days.push(start.plus({ days: i }).toISODate());
-  }
-
-  const blocks = days.map((dateISO) => formatDayBlock(dateISO, listEventsForDate(data, dateISO)));
-  const msg = `🗓️ <b>Settimana</b>\n\n` + blocks.join("\n\n");
-
-  await ctx.reply(msg, { parse_mode: "HTML" });
-});
-
-bot.command("prossimi", async (ctx) => {
-  const data = load();
-  const todayISO = DateTime.now().setZone(ZONE).toISODate();
-
-  const future = data.events
-    .filter((e) => e.date >= todayISO)
-    .sort((a, b) => a.date.localeCompare(b.date) || a.start.localeCompare(b.start));
-
-  if (!future.length) {
-    await ctx.reply("⏳ <b>Nessun impegno futuro.</b>", { parse_mode: "HTML" });
-    return;
-  }
-
-  // Group by date, show up to 10 days to avoid huge messages
-  const groups = new Map();
-  for (const e of future) {
-    if (!groups.has(e.date)) groups.set(e.date, []);
-    groups.get(e.date).push(e);
-  }
-
-  const dates = Array.from(groups.keys()).sort().slice(0, 10);
-  const blocks = dates.map((d) => formatDayBlock(d, groups.get(d)));
-
-  const msg = `⏳ <b>Prossimi impegni</b>\n\n` + blocks.join("\n\n");
-  await ctx.reply(msg, { parse_mode: "HTML" });
-});
-
-bot.command("cancella", async (ctx) => {
-  const parts = ctx.message.text.trim().split(/\s+/);
-  const id = Number(parts[1]);
-
-  if (!id) {
-    await ctx.reply("❌ Uso: <code>/cancella &lt;ID&gt;</code>\nEsempio: <code>/cancella 12</code>", {
-      parse_mode: "HTML",
-    });
-    return;
-  }
-
-  const data = load();
-  const idx = data.events.findIndex((e) => e.id === id);
-
-  if (idx === -1) {
-    await ctx.reply("❌ <b>ID non trovato.</b>", { parse_mode: "HTML" });
-    return;
-  }
-
-  const e = data.events[idx];
-  data.events.splice(idx, 1);
-  save(data);
-
-  const label = weekdayDateLabel(e.date);
-  const msg =
-    `✅ <b>Cancellato</b>\n` +
-    `#${e.id}  <code>${esc(e.start)}–${esc(e.end)}</code>  <b>${esc(e.title)}</b>\n` +
-    `<i>${esc(label)}</i>`;
-
-  await ctx.reply(msg, { parse_mode: "HTML" });
-});
-
-// ---------- Text handler: add event ----------
-bot.on("text", async (ctx) => {
-  const text = ctx.message.text.trim();
-  if (text.startsWith("/")) return;
-
-  const parsed = parseEventText(text, ZONE);
-  if (!parsed.ok) {
-    if (parsed.missing) {
-      await ctx.reply(formatUsage(parsed.missing, parsed.hint), { parse_mode: "HTML" });
+  bot.use(async (ctx, next) => {
+    if (!ctx.from || ctx.from.is_bot) return;
+    if (ctx.chat?.type !== "private") {
+      if (ctx.message?.text?.trimStart().startsWith("/")) {
+        await ctx.reply("Usami nella chat privata con il bot: la tua agenda resta personale.");
+      }
       return;
     }
-    await ctx.reply(`❌ <b>${esc(parsed.error || "Messaggio non valido.")}</b>`, { parse_mode: "HTML" });
-    return;
-  }
+    storage.update(data => { ensureUser(data, ctx.from.id, ctx.chat.id); });
+    return next();
+  });
 
-  const { title, dateISO, start, end } = parsed.event;
-
-  const data = load();
-  const sameDay = listEventsForDate(data, dateISO);
-
-  const conflicts = sameDay.filter((e) => overlaps(start, end, e.start, e.end));
-  if (conflicts.length) {
-    const conflictLines = conflicts.map((e) => `• ${formatEventLine(e)}`).join("\n");
-    const msg =
-      `❌ <b>Orario occupato</b>\n` +
-      `Hai già:\n${conflictLines}`;
-    await ctx.reply(msg, { parse_mode: "HTML" });
-    return;
-  }
-
-  const id = allocateId(data);
-  data.events.push({ id, title, date: dateISO, start, end });
-  save(data);
-
-  const savedLine = `✅ <b>Impegno salvato</b>\n${formatEventLine({ id, title, start, end })}\n<i>${esc(weekdayDateLabel(dateISO))}</i>`;
-
-  // If there are other events that day, list them too
-  if (sameDay.length) {
-    const otherLines = sameDay.map((e) => `• ${formatEventLine(e)}`).join("\n");
-    const msg =
-      `${savedLine}\n\n` +
-      `ℹ️ <b>Altri impegni nello stesso giorno:</b>\n` +
-      `${otherLines}`;
-    await ctx.reply(msg, { parse_mode: "HTML" });
-  } else {
-    await ctx.reply(savedLine, { parse_mode: "HTML" });
-  }
-});
-
-// ---------- Reminders ----------
-
-// 09:00 -> today
-cron.schedule(
-  "0 9 * * *",
-  async () => {
-    const data = load();
-    const chatId = data.meta.chat_id;
-    if (!chatId) return;
-
-    const todayISO = DateTime.now().setZone(ZONE).toISODate();
-    const rows = listEventsForDate(data, todayISO);
-    if (!rows.length) return;
-
-    const msg = `🔔 <b>Buongiorno!</b>\n` + formatDayBlock(todayISO, rows);
-    try {
-      await bot.telegram.sendMessage(Number(chatId), msg, { parse_mode: "HTML" });
-    } catch {}
-  },
-  { timezone: ZONE }
-);
-
-// 23:00 -> tomorrow
-cron.schedule(
-  "0 23 * * *",
-  async () => {
-    const data = load();
-    const chatId = data.meta.chat_id;
-    if (!chatId) return;
-
-    const tomorrowISO = DateTime.now().setZone(ZONE).plus({ days: 1 }).toISODate();
-    const rows = listEventsForDate(data, tomorrowISO);
-    if (!rows.length) return;
-
-    const msg = `🌙 <b>Promemoria di domani</b>\n` + formatDayBlock(tomorrowISO, rows);
-    try {
-      await bot.telegram.sendMessage(Number(chatId), msg, { parse_mode: "HTML" });
-    } catch {}
-  },
-  { timezone: ZONE }
-);
-
-cron.schedule(
-  "5 0 * * *",
-  async () => {
-    const data = load();
-    const todayISO = DateTime.now().setZone(ZONE).toISODate();
-
-    const before = data.events.length;
-    data.events = data.events.filter((e) => e.date >= todayISO);
-
-    if (data.events.length !== before) {
-      save(data);
-      console.log(`Pulizia eventi: rimossi ${before - data.events.length} eventi passati`);
+  const help = async ctx => replyHTML(ctx,
+    "📅 <b>La tua agenda personale</b>\n\n" +
+    "Scrivi: <code>Visita 13:00 14:00 17/01</code>\n" +
+    "Senza orario di fine, l'impegno dura un'ora.\n\n" +
+    "/oggi — Agenda di oggi\n/settimana — Prossimi 7 giorni\n/prossimi — Impegni futuri\n" +
+    "/cancella ID — Elimina un tuo impegno\n/info — Mostra i comandi\n\n" +
+    `Promemoria alle 09:00 e alle 23:00 (${esc(zone)}).\n` +
+    "Gli appuntamenti sono conservati sul server del gestore del bot.");
+  bot.start(help);
+  bot.command("info", help);
+  bot.command("oggi", async ctx => {
+    const user = storage.load().users[String(ctx.from.id)];
+    const date = today().toISODate();
+    await replyHTML(ctx, dayBlock(date, dayEvents(user, date)));
+  });
+  bot.command("settimana", async ctx => {
+    const user = storage.load().users[String(ctx.from.id)];
+    const start = today();
+    const blocks = Array.from({ length: 7 }, (_, offset) => {
+      const date = start.plus({ days: offset }).toISODate();
+      return dayBlock(date, dayEvents(user, date));
+    });
+    await replyHTML(ctx, "🗓️ <b>Settimana</b>\n\n" + blocks.join("\n\n"));
+  });
+  bot.command("prossimi", async ctx => {
+    const user = storage.load().users[String(ctx.from.id)];
+    const future = user.events.filter(event => event.date >= today().toISODate())
+      .sort((a, b) => a.date.localeCompare(b.date) || a.start.localeCompare(b.start));
+    if (!future.length) return replyHTML(ctx, "⏳ <b>Nessun impegno futuro.</b>");
+    const dates = [...new Set(future.map(event => event.date))].slice(0, 10);
+    await replyHTML(ctx, "⏳ <b>Prossimi impegni</b>\n\n" +
+      dates.map(date => dayBlock(date, dayEvents(user, date))).join("\n\n"));
+  });
+  bot.command("cancella", async ctx => {
+    const argument = ctx.message.text.trim().split(/\s+/);
+    const id = Number(argument[1]);
+    if (argument.length !== 2 || !Number.isSafeInteger(id) || id <= 0) {
+      return replyHTML(ctx, "Uso: <code>/cancella ID</code>\nEsempio: <code>/cancella 12</code>");
     }
-  },
-  { timezone: ZONE }
-);
+    const removed = storage.update(data => {
+      const user = ensureUser(data, ctx.from.id, ctx.chat.id);
+      const index = user.events.findIndex(event => event.id === id);
+      return index < 0 ? null : user.events.splice(index, 1)[0];
+    });
+    await replyHTML(ctx, removed
+      ? `✅ <b>Cancellato</b>\n${eventLine(removed)}\n<i>${esc(label(removed.date))}</i>`
+      : "ID non trovato nella tua agenda.");
+  });
+  bot.on("text", async ctx => {
+    const text = ctx.message.text.trim();
+    if (text.startsWith("/")) return;
+    const parsed = parseEventText(text, zone, now());
+    if (!parsed.ok) {
+      return replyHTML(ctx, parsed.missing
+        ? `Manca: <b>${esc(parsed.missing)}</b>\nEsempio: <code>${esc(parsed.hint || "Visita 13:00 14:00 17/01")}</code>`
+        : `❌ ${esc(parsed.error)}`);
+    }
+    const { title, dateISO, start, end } = parsed.event;
+    const result = storage.update(data => {
+      const user = ensureUser(data, ctx.from.id, ctx.chat.id);
+      const sameDay = dayEvents(user, dateISO);
+      const conflicts = sameDay.filter(event => minutes(start) < minutes(event.end) && minutes(end) > minutes(event.start));
+      if (conflicts.length) return { conflicts };
+      const event = { id: allocateId(user), title, date: dateISO, start, end };
+      user.events.push(event);
+      return { event, sameDay };
+    });
+    if (result.conflicts) {
+      return replyHTML(ctx, "❌ <b>Orario occupato</b>\n" + result.conflicts.map(eventLine).join("\n"));
+    }
+    const saved = `✅ <b>Impegno salvato</b>\n${eventLine(result.event)}\n<i>${esc(label(dateISO))}</i>`;
+    await replyHTML(ctx, saved + (result.sameDay.length
+      ? "\n\n<b>Altri impegni nello stesso giorno:</b>\n" + result.sameDay.map(eventLine).join("\n") : ""));
+  });
 
-bot.launch();
-console.log("Bot avviato 🚀");
+  bot.catch(async (_error, ctx) => {
+    logger.error("Operazione Telegram non completata. Nessun dettaglio personale registrato.");
+    try { await ctx.reply("Non sono riuscito a completare l'operazione. Controlla /prossimi prima di riprovare."); }
+    catch { logger.error("Invio del messaggio di errore non riuscito."); }
+  });
 
-process.once("SIGINT", () => bot.stop("SIGINT"));
-process.once("SIGTERM", () => bot.stop("SIGTERM"));
+  async function sendReminders(dayOffset) {
+    const data = storage.load();
+    const date = today().plus({ days: dayOffset }).toISODate();
+    for (const user of Object.values(data.users)) {
+      if (stopping) break;
+      const events = dayEvents(user, date);
+      if (!user.chat_id || !events.length) continue;
+      try {
+        const heading = dayOffset === 0 ? "🔔 <b>Impegni di oggi</b>" : "🌙 <b>Impegni di domani</b>";
+        for (const chunk of splitHTMLLines(heading + "\n" + dayBlock(date, events))) {
+          if (stopping) break;
+          await bot.telegram.sendMessage(user.chat_id, chunk, { parse_mode: "HTML" });
+        }
+      } catch { logger.error("Promemoria non consegnato a un destinatario; proseguo con gli altri."); }
+    }
+  }
+
+  function cleanupPastEvents() {
+    const cutoff = today().toISODate();
+    let removed = 0;
+    storage.update(data => {
+      for (const user of Object.values(data.users)) {
+        const before = user.events.length;
+        user.events = user.events.filter(event => event.date >= cutoff);
+        removed += before - user.events.length;
+      }
+    });
+    if (removed) logger.log(`Pulizia completata: ${removed} impegni passati eliminati.`);
+    return removed;
+  }
+
+  const guarded = action => async () => {
+    if (stopping) return;
+    try { await action(); } catch { logger.error("Attività programmata non completata; archivio conservato."); }
+  };
+  const options = { timezone: zone, noOverlap: true };
+  const tasks = [
+    scheduler.createTask("0 9 * * *", guarded(() => sendReminders(0)), options),
+    scheduler.createTask("0 23 * * *", guarded(() => sendReminders(1)), options),
+    scheduler.createTask("5 0 * * *", guarded(cleanupPastEvents), options),
+  ];
+  async function stop(reason = "arresto") {
+    stopping = true;
+    await Promise.allSettled(tasks.map(task => Promise.resolve().then(() => task.destroy())));
+    try { bot.stop(reason); } catch { /* Il collegamento può essere ancora in avvio. */ }
+  }
+  return { bot, storage, tasks, sendReminders, cleanupPastEvents, stop,
+    async start() {
+      return bot.launch({ allowedUpdates: ["message"] }, () => {
+        if (stopping) throw new Error("Avvio annullato.");
+        for (const task of tasks) task.start();
+        logger.log(`Scheduler @${bot.botInfo.username} collegato. Modalità multiutente, fuso ${zone}.`);
+      });
+    },
+  };
+}
+
+async function main() {
+  require("dotenv").config({ quiet: true });
+  const app = createSchedulerBot({ token: process.env.BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN,
+    zone: process.env.TZ || "Europe/Rome", legacyOwnerId: process.env.MY_USER_ID });
+  process.once("SIGINT", () => { void app.stop("SIGINT"); });
+  process.once("SIGTERM", () => { void app.stop("SIGTERM"); });
+  try { await app.start(); }
+  catch { await app.stop("errore"); throw new Error("Collegamento Telegram non riuscito."); }
+}
+if (require.main === module) {
+  main().catch(() => {
+    console.error("Avvio scheduler fallito: controlla configurazione, archivio e collegamento Telegram.");
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { createSchedulerBot, splitHTMLLines };

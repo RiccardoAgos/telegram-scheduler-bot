@@ -1,120 +1,63 @@
-# 📅 Telegram Scheduler Bot
+# Telegram Scheduler Bot
 
-A personal Telegram bot for managing events directly via chat.
+A personal project by **Riccardo Agostini**: a multi-user Telegram agenda with private appointments and scheduled reminders. It uses deterministic parsing, not an AI model.
 
-The bot allows users to create, validate and manage scheduled events using natural text messages, with automatic conflict detection and scheduled daily reminders.
+**Stack:** Node.js, Telegraf, Luxon, node-cron and a local JSON store.
 
----
+## Features
 
-## 🚀 Features
+- Separate appointments, IDs and reminders for each user in a private chat.
+- Date/time validation and overlap detection within each user's agenda.
+- Today's agenda at 09:00, tomorrow's agenda at 23:00, and cleanup of past dates at 00:05 in the configured timezone.
+- Atomic file writes and backup-based migration from the earlier single-user format.
 
-- 📌 Create events via text message
-- ✅ Input validation (date, time, format checking)
-- ⛔ Automatic time conflict detection
-- 📅 View daily agenda
-- 📆 View weekly agenda
-- 🔮 View upcoming future events
-- 🗑 Delete events using a unique event ID
-- 🔔 Automatic reminders:
-  - 09:00 → Summary of today's events
-  - 23:00 → Preview of tomorrow's events
-- 🧾 Clean HTML-formatted output for improved readability inside Telegram
+| Command | Action |
+| --- | --- |
+| `/start`, `/info` | Help and examples. |
+| `/oggi` | Today's appointments. |
+| `/settimana` | The next seven days. |
+| `/prossimi` | Upcoming appointments, up to ten dates. |
+| `/cancella ID` | Deletes an appointment from your own agenda. |
 
----
+Add an appointment with a message, using the Italian date format:
 
-## 🛠 Tech Stack
-
-- **Node.js**
-- **Telegraf** (Telegram Bot Framework)
-- **Luxon** (Date & Time handling)
-- **node-cron** (Scheduled reminders)
-- JSON-based local persistence with atomic file writing
-
----
-
-## 🧱 Architecture
-
-The project follows a modular and scalable structure:
-
-```
-index.js        # Bot entry point & command handling
-parse.js        # Message parsing and validation logic
-store.js        # Data persistence layer (JSON storage)
+```text
+Visita 13:00 14:00 17/01/2027
+Allenamento 18:00 19:30 12 aprile 2027
+Telefonata 10:00 17/01
 ```
 
-### Design Principles
+Put the date last. The end time is optional and defaults to one hour later; appointments must start and end on the same day. Without a year, the next valid occurrence is used. Explicit past dates are rejected.
 
-- Clear separation of concerns (parser, storage, bot logic)
-- Atomic file writes to prevent data corruption
-- Structured input validation
-- Clean and maintainable command handling
-- Designed for future migration to database storage
+## Run locally
 
----
-
-## ⚙️ Installation
-
-1. Clone the repository:
+Requirements: Node.js 20+ and a Telegram bot token from BotFather.
 
 ```bash
-git clone https://github.com/RiccardoAgos/telegram-scheduler-bot.git
-cd telegram-scheduler-bot
+npm ci
+cp .env.example .env
 ```
 
-2. Install dependencies:
+Set `BOT_TOKEN` and optionally `TZ` (default: `Europe/Rome`), then run:
 
 ```bash
-npm install
+npm run check
+npm test
+npm start
 ```
 
-3. Create a `.env` file in the root directory:
+Do not start a local instance with a token already running elsewhere. The 11 automated functional tests use temporary files and a simulated Telegram client; they do not send real messages or read your agenda.
 
-```
-TELEGRAM_BOT_TOKEN=your_token_here
-```
+## Storage and deployment
 
-4. Start the bot:
+Appointments are stored in `data.json` beside `index.js`, grouped by Telegram user ID. The bot only handles private chats. Run **one process with persistent storage**; this file-based approach is intended for small deployments, not multiple concurrent server instances. The server administrator can access the file; agendas are not individually encrypted. Never publish `.env`, `data.json` or its backups.
+
+The process must be running at reminder times; missed reminders are not replayed after downtime. Reminders are only sent when that day has appointments. One unreachable recipient does not block the others.
+
+For an existing installation, preserve `.env` and `data.json`. `MY_USER_ID` is only used to identify the owner when migrating old data, not to restrict access. A valid legacy store is backed up before conversion; an ambiguous owner, corrupt JSON or unknown format stops migration rather than clearing data. Check it before an update:
 
 ```bash
-node index.js
+npm run check:data
 ```
 
----
-
-## 🔐 Environment Variables
-
-| Variable | Description |
-|----------|------------|
-| TELEGRAM_BOT_TOKEN | Telegram Bot API token |
-
----
-
-## 📦 Data Storage
-
-Events are stored locally in a JSON file with atomic write operations to ensure data integrity and prevent corruption.
-
-This structure allows easy migration to:
-- PostgreSQL
-- MongoDB
-- Multi-user architecture
-
----
-
-## 🔮 Future Improvements
-
-- Multi-user support
-- Event editing functionality
-- Custom reminder times
-- Admin dashboard
-- Docker containerization
-- CI/CD integration
-- Database integration
-
----
-
-## 👨‍💻 Author
-
-Riccardo Agostini  
-Software Developer  
-
-GitHub: https://github.com/RiccardoAgos
+This read-only check reports counts without displaying appointment details. `data_example.json` contains synthetic sample data.
