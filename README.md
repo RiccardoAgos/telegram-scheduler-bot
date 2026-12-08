@@ -61,3 +61,7 @@ npm run check:data
 ```
 
 This read-only check reports counts without displaying appointment details. `data_example.json` contains synthetic sample data.
+
+## Related projects
+
+[ExpenseMate - mobile app showcase](https://github.com/RiccardoAgos/expensemate) · [Telegram Event Assistant](https://github.com/RiccardoAgos/telegram-event-assistant) · [Personal website](https://riccardoagos.github.io/)
